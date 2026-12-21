@@ -147,6 +147,7 @@ The value is a comma-separated list of IP addresses and CIDR networks. A bare ad
 - Rustrak checks the address of the connection itself. It ignores `X-Forwarded-For`, so a client cannot claim a trusted address.
 - Behind a reverse proxy, every request comes from the proxy's address. Trusting it trusts everyone the proxy lets through.
 - A browser request sent from another site still has to sign in, and so does one whose `Host` is not an IP address, `localhost`, or the host of `PUBLIC_URL` or `DASHBOARD_URL`. That stops a page you visit from using your trusted browser to read or change Rustrak.
+- Requests Rustrak itself sends for a user (uptime checks, alerts, plugins) never act as the owner, even when they reach Rustrak from a trusted address.
 - Ingestion is unchanged: SDKs still need the DSN key.
 - Two-factor sign-in is not asked for, and everything done this way is recorded as the owner.
 - If you sign in as someone else, that session wins. **Sign out** works, but the next page load puts you back in as the owner.
@@ -421,13 +422,26 @@ curl http://localhost:8080/metrics
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `RUSTRAK_SCRUB_IP_ADDRESSES` | `off` | `on` stores no client IP address, in any project |
+| `RUSTRAK_SCRUB_DATA` | `off` | `on` runs the data scrubber in every project, whatever its own setting |
+| `RUSTRAK_SCRUB_DEFAULTS` | `off` | `on` runs the default scrubbers in every project |
+| `RUSTRAK_SENSITIVE_FIELDS` | none | Comma separated keys every project filters, besides its own |
+| `RUSTRAK_SAFE_FIELDS` | none | Comma separated keys no project filters, besides its own |
 
-By default each event, transaction and span keeps the address it was sent from, as Sentry does. With this on, nothing that arrives afterwards keeps it: the address is not stored, and neither are the IP fields an SDK sends (`user.ip_address`, `request.env.REMOTE_ADDR`, `sdk.client_ip`, and the `client.address` and `user.ip_address` attributes of logs, spans and metrics). An address anywhere else in the payload, such as a request header or a message, is still stored. The access log writes `-` in place of the client. Rate limits still use the address in memory.
+By default each event, transaction and span keeps the address it was sent from, as Sentry does. With this on, nothing that arrives afterwards keeps it: the address is not stored, and neither are the IP fields an SDK sends (`user.ip_address`, `request.env.REMOTE_ADDR`, `sdk.client_ip`, and the `client.address` and `user.ip_address` attributes of logs, spans and metrics). An address in a field that can hold personal data, such as a breadcrumb, `extra` or a log attribute, is replaced with `[ip]`. The access log writes `-` in place of the client. Rate limits still use the address in memory.
 
 Each project can also turn this on for itself, under [**Settings → Data → Prevent storing IP addresses**](/usage/projects#ip-addresses). This variable applies it to every project, whatever their own setting says.
 
 ```bash
 RUSTRAK_SCRUB_IP_ADDRESSES=on
+```
+
+The data scrubber is on in every new project, with its default scrubbers. The other variables make a setting apply to all projects at once: a project can add to them but not turn them off. See [Data scrubbing](/usage/projects#data-scrubbing) for what each one filters.
+
+```bash
+RUSTRAK_SCRUB_DATA=on
+RUSTRAK_SCRUB_DEFAULTS=on
+RUSTRAK_SENSITIVE_FIELDS=pin,card_holder
+RUSTRAK_SAFE_FIELDS=order_id
 ```
 
 ## Alerts
@@ -443,6 +457,22 @@ If your chat server or automation tool runs on your own network, for example an 
 ```bash
 RUSTRAK_ALERTS_ALLOW_PRIVATE_NETWORKS=on
 ```
+
+Link-local and cloud metadata addresses stay refused either way.
+
+## Uptime
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RUSTRAK_UPTIME_ALLOW_PRIVATE_NETWORKS` | `on` | `off` keeps uptime checks on the public internet |
+
+[Uptime checks](/usage/uptime) leave from the Rustrak server and can reach services on its own network, which is what a self-hosted monitor is usually for. Anyone who may create a monitor picks the URL, the method and the body, so if you give that permission to people who should not reach your network, turn this off:
+
+```bash
+RUSTRAK_UPTIME_ALLOW_PRIVATE_NETWORKS=off
+```
+
+A check of a private address then fails with "Destination not allowed". Link-local and cloud metadata addresses, such as `169.254.169.254`, are refused whatever this is set to.
 
 ## N+1 queries
 
