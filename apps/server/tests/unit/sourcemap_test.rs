@@ -1,9 +1,12 @@
+use crate::common::fixtures::shop_event;
+use crate::common::{BuildFiles, shop_files};
 use async_trait::async_trait;
 use bytes::Bytes;
 use rustrak::error::AppResult;
 use rustrak::services::sourcemap::{
     SourceMapEntry, SourceMapProvider, normalize_sentry_position, rewrite_frames,
 };
+use rustrak::services::{calculate_grouping_key, calculate_grouping_key_v3};
 use serde_json::json;
 
 // ---------------------------------------------------------------------------
@@ -148,12 +151,17 @@ fn test_normalize_lineno_one() {
 
 #[test]
 fn test_normalize_lineno_valid() {
-    assert_eq!(normalize_sentry_position(Some(5), Some(10)), Some((4, 10)));
+    assert_eq!(normalize_sentry_position(Some(5), Some(10)), Some((4, 9)));
 }
 
 #[test]
 fn test_normalize_colno_absent() {
     assert_eq!(normalize_sentry_position(Some(3), None), Some((2, 0)));
+}
+
+#[test]
+fn test_normalize_colno_zero() {
+    assert_eq!(normalize_sentry_position(Some(5), Some(0)), Some((4, 0)));
 }
 
 #[test]
@@ -792,4 +800,306 @@ async fn test_rewrite_asks_once_per_event_for_a_missing_sourcemap() {
     );
     let f = &event["exception"]["values"][0]["stacktrace"]["frames"][4];
     assert_eq!(f["filename"], "app.js", "frames stay untouched on a miss");
+}
+
+// ---------------------------------------------------------------------------
+// in_app
+// ---------------------------------------------------------------------------
+
+/// Sentry's `is_in_app` (sentry/lang/javascript/processing.py): the SDK can
+/// only tell the bundle's URL, which its packages share.
+#[rstest::rstest]
+#[case::exception("exception")]
+#[case::thread("threads")]
+#[tokio::test]
+async fn a_frame_mapped_into_a_package_is_not_in_app(#[case] root: &str) {
+    let mut event = shop_event();
+    event[root] = event["exception"].take();
+
+    rewrite_frames(&shop_files(), 1, &mut event).await.unwrap();
+
+    let frames = &event[root]["values"][0]["stacktrace"]["frames"];
+    let in_app: Vec<_> = frames
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["filename"].as_str().unwrap(),
+                f["in_app"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        in_app,
+        [
+            ("src/cart.ts", true),
+            ("src/cart.ts", true),
+            ("src/cart.ts", true),
+            ("src/cart.ts", true),
+            ("node_modules/list-kit/index.js", false),
+            ("src/cart.ts", true),
+            ("src/cart.ts", true),
+        ]
+    );
+}
+
+/// A frame a source map resolves to `source`, in a script at `script`.
+#[rstest::rstest]
+#[case::relative("../../node_modules/list-kit/index.js", json!(true), false)]
+#[case::bare("node_modules/list-kit/index.js", json!(true), false)]
+#[case::webpack("webpack://shop/./node_modules/list-kit/index.js", json!(true), false)]
+#[case::turbopack("turbopack:///[project]/node_modules/list-kit/index.js", json!(true), false)]
+#[case::webpack_1("webpack:///./~/list-kit/index.js", json!(true), false)]
+#[case::windows("..\\node_modules\\list-kit\\index.js", json!(true), false)]
+#[case::other_case("../Node_Modules/list-kit/index.js", json!(true), false)]
+#[case::webpack_app("webpack:///./src/cart.ts", json!(true), true)]
+#[case::webpack_app_marked_out("webpack:///./src/cart.ts", json!(false), true)]
+#[case::webpack_app_unmarked("webpack:///./src/cart.ts", json!(null), true)]
+#[case::app_keeps_the_sdk_value("../src/cart.ts", json!(false), false)]
+#[case::similar_name("src/my_node_modules/cart.ts", json!(true), true)]
+#[case::a_file("src/node_modules", json!(true), true)]
+#[tokio::test]
+async fn a_mapped_frame_is_in_app_by_its_source(
+    #[case] source: &str,
+    #[case] sdk: serde_json::Value,
+    #[case] in_app: bool,
+) {
+    let frame = mapped_frame("https://shop.example/assets/app.js", source, sdk).await;
+    assert_eq!(
+        (&frame["filename"], &frame["in_app"]),
+        (&json!(source), &json!(in_app))
+    );
+}
+
+/// A relative source belongs where its script is.
+#[rstest::rstest]
+#[case("app:///main.jsbundle", "/shop/src/cart.ts", json!(false), true)]
+#[case("app:///main.jsbundle", "/shop/node_modules/list-kit/index.js", json!(true), false)]
+#[case("https://cdn.example/node_modules/kit/dist/kit.js", "../src/kit.ts", json!(true), false)]
+#[case("https://cdn.example/node_modules/kit/dist/kit.js", "webpack://kit/./src/kit.ts", json!(true), true)]
+#[case("app:///main.jsbundle", "C:\\shop\\src\\cart.ts", json!(false), true)]
+#[case("https://cdn.example/node_modules/kit/dist/kit.js", "~/src/kit.ts", json!(true), true)]
+#[tokio::test]
+async fn a_mapped_frame_is_in_app_by_where_its_script_is(
+    #[case] script: &str,
+    #[case] source: &str,
+    #[case] sdk: serde_json::Value,
+    #[case] in_app: bool,
+) {
+    let frame = mapped_frame(script, source, sdk).await;
+    assert_eq!(frame["in_app"], in_app);
+}
+
+async fn mapped_frame(script: &str, source: &str, in_app: serde_json::Value) -> serde_json::Value {
+    let files = BuildFiles {
+        source_map: json!({"version": 3, "sources": [source], "mappings": "AAAA"}).to_string(),
+    };
+    let mut event = make_event(script, "abc123", 1, 0);
+    event["exception"]["values"][0]["stacktrace"]["frames"][0]["in_app"] = in_app;
+    rewrite_frames(&files, 1, &mut event).await.unwrap();
+    event["exception"]["values"][0]["stacktrace"]["frames"][0].take()
+}
+
+/// Without a source map, as a development server's or a native frame is.
+#[rstest::rstest]
+#[case::dev_server(
+    "javascript",
+    "http://localhost:5173/node_modules/.vite/deps/react.js?v=1",
+    true,
+    false
+)]
+#[case::dev_server_app("javascript", "http://localhost:5173/src/cart.ts", true, true)]
+#[case::native("javascript", "[native code]", true, false)]
+#[case::node_builtin("node", "node:internal/timers", true, false)]
+#[case::node_app("node", "/srv/shop/cart.js", true, true)]
+#[case::react_native("javascript", "app:///main.jsbundle", false, true)]
+#[case::not_javascript("python", "/srv/node_modules/tool.py", true, true)]
+#[tokio::test]
+async fn an_unmapped_frame_is_in_app_by_its_path(
+    #[case] platform: &str,
+    #[case] path: &str,
+    #[case] sdk: bool,
+    #[case] in_app: bool,
+) {
+    let mut event = json!({
+        "platform": platform,
+        "exception": { "values": [{ "stacktrace": { "frames": [
+            { "filename": path, "function": "f", "lineno": 3, "in_app": sdk }
+        ]}}]}
+    });
+    let before = rewrite_frames(&shop_files(), 1, &mut event).await.unwrap();
+
+    let frame = &event["exception"]["values"][0]["stacktrace"]["frames"][0];
+    assert_eq!(frame["in_app"], in_app);
+    let changed = "/exception/values/0/stacktrace/frames/0/in_app".to_string();
+    let expected = if sdk == in_app {
+        vec![]
+    } else {
+        vec![(changed, json!(sdk))]
+    };
+    assert_eq!(
+        before, expected,
+        "the older grouping key needs the old value"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Columns
+// ---------------------------------------------------------------------------
+
+/// An SDK counts columns from 1 and a source map from 0. Firefox and Safari
+/// put a call at its `(`, right before the first argument: here `f(a)`, from a
+/// call on two lines.
+#[rstest::rstest]
+#[case::exception("exception")]
+#[case::thread("threads")]
+#[tokio::test]
+async fn a_call_is_found_at_its_own_line_and_column(#[case] root: &str) {
+    let files = BuildFiles {
+        source_map: json!({
+            "version": 3,
+            "sources": ["src/pay.ts"],
+            "sourcesContent": ["  charge(\n    card);"],
+            "mappings": "AAAE,EACE"
+        })
+        .to_string(),
+    };
+    let mut event = make_event("bundle.js", "abc123", 1, 2);
+    event[root] = event["exception"].take();
+
+    rewrite_frames(&files, 1, &mut event).await.unwrap();
+
+    let frame = &event[root]["values"][0]["stacktrace"]["frames"][0];
+    assert_eq!(
+        (&frame["lineno"], &frame["colno"], &frame["context_line"]),
+        (&json!(1), &json!(3), &json!("  charge("))
+    );
+}
+
+/// The first column of a section belongs to it, and the one before does not.
+#[rstest::rstest]
+#[case(40, "src/b.ts")]
+#[case(41, "src/c.ts")]
+#[tokio::test]
+async fn a_section_starts_at_its_own_column(#[case] colno: u64, #[case] source: &str) {
+    let provider = FakeSourceMapProvider::with_data(make_index_sourcemap());
+    let mut event = make_event("bundle.js", "abc123", 4, colno);
+
+    rewrite_frames(&provider, 1, &mut event).await.unwrap();
+
+    let frame = &event["exception"]["values"][0]["stacktrace"]["frames"][0];
+    assert_eq!(frame["filename"], source);
+}
+
+/// Hermes counts bytecode offsets from 1 too: the second function starts at
+/// offset 11.
+#[rstest::rstest]
+#[case(11, "foo")]
+#[case(12, "bar")]
+#[tokio::test]
+async fn a_hermes_offset_counts_from_one(#[case] colno: u64, #[case] function: &str) {
+    let map = json!({
+        "version": 3,
+        "sources": ["src/App.tsx"],
+        "names": [],
+        "mappings": "AAAA,WACA",
+        "x_facebook_sources": [[{"names": ["foo", "bar"], "mappings": "AAA;ACC"}]]
+    });
+    let provider = FakeSourceMapProvider::with_data(map.to_string().into());
+    let mut event = make_event("index.android.bundle", "abc123", 1, colno);
+
+    rewrite_frames(&provider, 1, &mut event).await.unwrap();
+
+    let frame = &event["exception"]["values"][0]["stacktrace"]["frames"][0];
+    assert_eq!(frame["function"], function);
+}
+
+/// A frame can move to another file and out of the app at once: the older key
+/// puts both back, and leaves the event as it was.
+#[tokio::test]
+async fn the_older_key_leaves_a_moved_frame_as_it_was() {
+    let files = BuildFiles {
+        source_map: json!({
+            "version": 3,
+            "sources": ["node_modules/list-kit/index.js", "src/cart.ts"],
+            "mappings": "AAAA,CCAA"
+        })
+        .to_string(),
+    };
+    let mut event = make_event("bundle.js", "abc123", 1, 1);
+    event["platform"] = json!("javascript");
+    let frame = &mut event["exception"]["values"][0]["stacktrace"]["frames"][0];
+    frame["function"] = json!("pay");
+    frame["in_app"] = json!(true);
+    let mut before = rewrite_frames(&files, 1, &mut event).await.unwrap();
+    let resolved = event.clone();
+    let mut in_0_40 = event.clone();
+    in_0_40["exception"]["values"][0]["stacktrace"]["frames"][0] = json!({
+        "filename": "src/cart.ts", "function": "pay", "lineno": 1, "colno": 1, "in_app": true
+    });
+
+    let key = calculate_grouping_key_v3(&mut event, &mut before);
+
+    assert_eq!(key, calculate_grouping_key(&in_0_40));
+    assert_ne!(key, calculate_grouping_key(&resolved));
+    assert_eq!(event, resolved);
+}
+
+/// A position before its line's first token belongs to none, as in Symbolicator:
+/// it is not in the code the line above ends with. Up to 0.40 it was resolved
+/// there, so the older key still is.
+#[rstest::rstest]
+#[case::before_the_first_token("AAAA;IACA", 3)]
+#[case::a_line_without_tokens("AAAA;;AACA", 1)]
+#[tokio::test]
+async fn a_position_before_its_lines_first_token_stays_unmapped(
+    #[case] mappings: &str,
+    #[case] colno: u64,
+) {
+    let files = BuildFiles {
+        source_map: json!({
+            "version": 3,
+            "sources": ["src/pay.ts"],
+            "sourcesContent": ["charge(\ncard);"],
+            "mappings": mappings
+        })
+        .to_string(),
+    };
+    let mut event = make_event("bundle.js", "abc123", 2, colno);
+    event["exception"]["values"][0]["stacktrace"]["frames"][0]["function"] = json!("pay");
+    let sent = event.clone();
+    let mut in_0_40 = event.clone();
+    in_0_40["exception"]["values"][0]["stacktrace"]["frames"][0] = json!({
+        "filename": "src/pay.ts", "function": "pay", "lineno": 1, "colno": 0,
+        "context_line": "charge("
+    });
+
+    let mut before = rewrite_frames(&files, 1, &mut event).await.unwrap();
+
+    assert_eq!(event, sent);
+    assert_eq!(
+        calculate_grouping_key_v3(&mut event, &mut before),
+        calculate_grouping_key(&in_0_40)
+    );
+    assert_eq!(event, sent);
+}
+
+/// The first token of a line starts at its own column.
+#[tokio::test]
+async fn a_lines_first_token_is_found_at_its_column() {
+    let files = BuildFiles {
+        source_map: json!({
+            "version": 3,
+            "sources": ["src/pay.ts"],
+            "mappings": "AAAA;IACA"
+        })
+        .to_string(),
+    };
+    let mut event = make_event("bundle.js", "abc123", 2, 5);
+
+    rewrite_frames(&files, 1, &mut event).await.unwrap();
+
+    let frame = &event["exception"]["values"][0]["stacktrace"]["frames"][0];
+    assert_eq!((&frame["lineno"], &frame["colno"]), (&json!(2), &json!(1)));
 }

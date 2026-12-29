@@ -2,6 +2,7 @@
 //! from its end, as Relay's selectors are.
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use super::schema::{Pii, Types};
@@ -52,7 +53,7 @@ pub(super) enum Selector {
     ByKey(HashMap<String, Vec<Vec<Item>>>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Item {
     Type(Types),
     Index(usize),
@@ -177,26 +178,121 @@ fn path_matches(items: &[Item], path: &Path, pii: Pii) -> bool {
         && rest.next().is_none()
 }
 
-/// Parses a path selector, such as `extra.'do_not_scrub.dot'.**` or
-/// `$user.id`: items joined by dots. `None` when it is not one.
+/// Parses a selector, such as `extra.'do_not_scrub.dot'.**` or
+/// `$user.id && !$user.email`: paths joined with `&&`, `||` and `!` (or
+/// `&`, `|` and `~`), in parentheses or not. Why not, when it is not one.
+pub(super) fn parse_selector(text: &str) -> Result<Selector, String> {
+    let mut parser = Parser {
+        rest: text,
+        depth: 0,
+    };
+    let selector = parser.or()?;
+    parser.space();
+    if !parser.rest.is_empty() {
+        return Err(format!("unexpected {:?} in selector", parser.rest));
+    }
+    Ok(selector)
+}
+
+/// [`parse_selector`], `None` when it is not one.
 pub(super) fn parse_path(text: &str) -> Option<Selector> {
-    let mut items = Vec::new();
-    let mut rest = text.trim_matches(' ');
-    loop {
-        let (item, after) = parse_item(rest)?;
-        items.push(item);
-        rest = after.trim_start_matches(' ');
-        if rest.is_empty() {
-            break;
+    parse_selector(text).ok()
+}
+
+/// How deep parentheses may nest, far past what anyone writes, so a
+/// selector cannot recurse until the stack runs out.
+const MAX_NESTING: usize = 64;
+
+struct Parser<'a> {
+    rest: &'a str,
+    depth: usize,
+}
+
+impl Parser<'_> {
+    fn space(&mut self) {
+        self.rest = self.rest.trim_start_matches(' ');
+    }
+
+    /// Takes the first of `tokens` that `rest` starts with.
+    fn take(&mut self, tokens: &[&str]) -> bool {
+        self.space();
+        for token in tokens {
+            if let Some(rest) = self.rest.strip_prefix(token) {
+                self.rest = rest;
+                return true;
+            }
         }
-        rest = rest.strip_prefix('.')?.trim_start_matches(' ');
+        false
     }
-    let deep = items.iter().filter(|i| **i == Item::DeepWildcard).count();
-    let lone_wildcard = items.len() == 1 && matches!(items[0], Item::Wildcard | Item::DeepWildcard);
-    if deep > 1 || lone_wildcard {
-        return None;
+
+    fn or(&mut self) -> Result<Selector, String> {
+        let mut all = vec![self.and()?];
+        while self.take(&["||", "|"]) {
+            all.push(self.and()?);
+        }
+        Ok(one_or(all, Selector::Or))
     }
-    Some(Selector::Path(items))
+
+    fn and(&mut self) -> Result<Selector, String> {
+        let mut all = vec![self.not()?];
+        while self.take(&["&&", "&"]) {
+            all.push(self.not()?);
+        }
+        Ok(one_or(all, Selector::And))
+    }
+
+    fn not(&mut self) -> Result<Selector, String> {
+        if self.take(&["!", "~"]) {
+            return Ok(Selector::Not(Box::new(self.group()?)));
+        }
+        self.group()
+    }
+
+    fn group(&mut self) -> Result<Selector, String> {
+        if !self.take(&["("]) {
+            return self.path();
+        }
+        self.depth += 1;
+        if self.depth > MAX_NESTING {
+            return Err("selector nested too deeply".into());
+        }
+        let selector = self.or()?;
+        self.depth -= 1;
+        if !self.take(&[")"]) {
+            return Err("missing ) in selector".into());
+        }
+        Ok(selector)
+    }
+
+    /// Items joined by dots.
+    fn path(&mut self) -> Result<Selector, String> {
+        let mut items = Vec::new();
+        loop {
+            self.space();
+            let (item, rest) = parse_item(self.rest)
+                .ok_or_else(|| format!("unexpected {:?} in selector", self.rest))?;
+            items.push(item);
+            self.rest = rest;
+            if !self.take(&["."]) {
+                break;
+            }
+        }
+        if items.iter().filter(|i| **i == Item::DeepWildcard).count() > 1 {
+            return Err("deep wildcard used more than once".into());
+        }
+        if items == [Item::Wildcard] {
+            return Err("wildcard must be part of a path".into());
+        }
+        Ok(Selector::Path(items))
+    }
+}
+
+fn one_or(mut all: Vec<Selector>, many: fn(Vec<Selector>) -> Selector) -> Selector {
+    if all.len() == 1 {
+        all.remove(0)
+    } else {
+        many(all)
+    }
 }
 
 /// One item at the start of `text`, and what follows it.
@@ -243,4 +339,34 @@ fn parse_item(text: &str) -> Option<(Item, &str)> {
         return Some((Item::Key(text[..end].to_string()), &text[end..]));
     }
     None
+}
+
+/// The order Relay sorts selectors in, and so runs their rules in: the
+/// order its `SelectorSpec` derives (`And`, `Or`, `Not`, `Path`, then what
+/// each holds), not the order of their text.
+pub(super) fn relay_order(a: &Selector, b: &Selector) -> Ordering {
+    fn rank(s: &Selector) -> u8 {
+        match s {
+            Selector::And(_) => 0,
+            Selector::Or(_) => 1,
+            Selector::Not(_) => 2,
+            Selector::Path(_) => 3,
+            Selector::ByKey(_) => 4,
+        }
+    }
+    fn list(a: &[Selector], b: &[Selector]) -> Ordering {
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| relay_order(a, b))
+            .find(|o| o.is_ne())
+            .unwrap_or_else(|| a.len().cmp(&b.len()))
+    }
+    match (a, b) {
+        (Selector::And(a), Selector::And(b)) | (Selector::Or(a), Selector::Or(b)) => list(a, b),
+        (Selector::Not(a), Selector::Not(b)) => relay_order(a, b),
+        // Steps compare as Relay's do: a type, an index, a key, then the
+        // wildcards, the basic types before the schema's.
+        (Selector::Path(a), Selector::Path(b)) => a.cmp(b),
+        _ => rank(a).cmp(&rank(b)),
+    }
 }

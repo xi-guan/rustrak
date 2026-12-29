@@ -1628,6 +1628,7 @@ export const zProjectResponse = z.object({
     rate_limit_per_hour: z.nullable(z.int()),
     rate_limit_per_minute: z.nullable(z.int()),
     rate_limited_event_count: z.int(),
+    relay_pii_config: z.nullable(z.string()),
     replay_hydration_error_issues: z.boolean(),
     replay_rage_click_issues: z.boolean(),
     resolve_age: z.nullable(z.int()),
@@ -2351,6 +2352,24 @@ export const zPermissionSpec = z.object({
 
 export const zSeenResponse = z.object({
     has_seen: z.boolean()
+});
+
+export const zSelectorSuggestionType = z.enum(['value']);
+
+/**
+ * A selector for a data scrubbing rule, with the values it named.
+ */
+export const zSelectorSuggestion = z.object({
+    examples: z.array(z.string()),
+    type: zSelectorSuggestionType,
+    value: z.string()
+});
+
+/**
+ * The selectors of an event's fields.
+ */
+export const zSelectorSuggestionsResponse = z.object({
+    suggestions: z.array(zSelectorSuggestion)
 });
 
 /**
@@ -3237,6 +3256,7 @@ export const zUpdateProject = z.object({
     product_order: z.nullish(z.array(zProduct)),
     rate_limit_per_hour: z.nullish(z.int()),
     rate_limit_per_minute: z.nullish(z.int()),
+    relay_pii_config: z.nullish(z.string()),
     replay_hydration_error_issues: z.nullish(z.boolean()),
     replay_rage_click_issues: z.nullish(z.boolean()),
     resolve_age: z.nullish(z.int()),
@@ -4295,6 +4315,7 @@ export const zProjectsListResponse = z.object({
         rate_limit_per_hour: z.nullable(z.int()),
         rate_limit_per_minute: z.nullable(z.int()),
         rate_limited_event_count: z.int(),
+        relay_pii_config: z.nullable(z.string()),
         replay_hydration_error_issues: z.boolean(),
         replay_rage_click_issues: z.boolean(),
         resolve_age: z.nullable(z.int()),
@@ -4350,6 +4371,19 @@ export const zProjectsUpdatePath = z.object({
  * Project updated
  */
 export const zProjectsUpdateResponse = zProjectResponse;
+
+export const zProjectsListSelectorSuggestionsPath = z.object({
+    id: z.int().check(z.minimum(-2147483648, { error: 'Invalid value: Expected int32 to be >= -2147483648' }), z.maximum(2147483647, { error: 'Invalid value: Expected int32 to be <= 2147483647' }))
+});
+
+export const zProjectsListSelectorSuggestionsQuery = z.object({
+    event_id: z.nullish(z.string())
+});
+
+/**
+ * Selectors, none without an event that is found
+ */
+export const zProjectsListSelectorSuggestionsResponse = zSelectorSuggestionsResponse;
 
 export const zAgentsConversationsPath = z.object({
     project_id: z.int().check(z.minimum(-2147483648, { error: 'Invalid value: Expected int32 to be >= -2147483648' }), z.maximum(2147483647, { error: 'Invalid value: Expected int32 to be <= 2147483647' }))

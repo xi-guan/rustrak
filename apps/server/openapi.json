@@ -10,7 +10,7 @@
       "name": "AGPL-3.0-only",
       "identifier": "AGPL-3.0-only"
     },
-    "version": "0.40.2"
+    "version": "0.41.0"
   },
   "paths": {
     "/api/0/issues/{issue_id}/": {
@@ -4596,7 +4596,8 @@
                           "scrub_data",
                           "scrub_defaults",
                           "sensitive_fields",
-                          "safe_fields"
+                          "safe_fields",
+                          "relay_pii_config"
                         ],
                         "properties": {
                           "created_at": {
@@ -4670,6 +4671,13 @@
                             "type": "integer",
                             "format": "int64",
                             "description": "Events the quota dropped after ingest had accepted them."
+                          },
+                          "relay_pii_config": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "Advanced Data Scrubbing's rules, as a JSON string; `null` when there\nare none."
                           },
                           "replay_hydration_error_issues": {
                             "type": "boolean",
@@ -5037,6 +5045,86 @@
           },
           "409": {
             "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/projects/{id}/data-scrubbing-selector-suggestions": {
+      "get": {
+        "tags": [
+          "Projects"
+        ],
+        "summary": "List the selectors a data scrubbing rule can use to name an event's fields, with what they held.",
+        "operationId": "projects.listSelectorSuggestions",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "event_id",
+            "in": "query",
+            "description": "The Sentry ID of one of the project's events, 32 hex digits.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Selectors, none without an event that is found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelectorSuggestionsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -29809,7 +29897,8 @@
           "scrub_data",
           "scrub_defaults",
           "sensitive_fields",
-          "safe_fields"
+          "safe_fields",
+          "relay_pii_config"
         ],
         "properties": {
           "created_at": {
@@ -29883,6 +29972,13 @@
             "type": "integer",
             "format": "int64",
             "description": "Events the quota dropped after ingest had accepted them."
+          },
+          "relay_pii_config": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Advanced Data Scrubbing's rules, as a JSON string; `null` when there\nare none."
           },
           "replay_hydration_error_issues": {
             "type": "boolean",
@@ -31682,6 +31778,53 @@
         "properties": {
           "has_seen": {
             "type": "boolean"
+          }
+        }
+      },
+      "SelectorSuggestion": {
+        "type": "object",
+        "description": "A selector for a data scrubbing rule, with the values it named.",
+        "required": [
+          "type",
+          "value",
+          "examples"
+        ],
+        "properties": {
+          "examples": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What it named in the event, when that was a string."
+          },
+          "type": {
+            "$ref": "#/components/schemas/SelectorSuggestionType",
+            "description": "Always `value`: a selector, not an operator."
+          },
+          "value": {
+            "type": "string",
+            "description": "The selector, such as `extra.order` or `$frame.vars.foo`."
+          }
+        }
+      },
+      "SelectorSuggestionType": {
+        "type": "string",
+        "enum": [
+          "value"
+        ]
+      },
+      "SelectorSuggestionsResponse": {
+        "type": "object",
+        "description": "The selectors of an event's fields.",
+        "required": [
+          "suggestions"
+        ],
+        "properties": {
+          "suggestions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SelectorSuggestion"
+            }
           }
         }
       },
@@ -33967,6 +34110,13 @@
             ],
             "format": "int64",
             "description": "The project's own events-per-minute limit. It can only tighten the\noperator's `MAX_EVENTS_PER_PROJECT_PER_MINUTE`, never raise it.\nAbsent leaves it as it is; `null` removes it."
+          },
+          "relay_pii_config": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Advanced Data Scrubbing (Sentry's `relayPiiConfig`): rules, and the\nselectors each applies to, as a JSON string in Relay's format. They\nrun before the data scrubber's. An empty string removes them."
           },
           "replay_hydration_error_issues": {
             "type": [

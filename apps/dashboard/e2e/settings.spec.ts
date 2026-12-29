@@ -80,6 +80,373 @@ test.describe('project settings', () => {
     await expect(page.getByRole('switch', { name })).toBeChecked();
   });
 
+  test('a scrubbing rule made from an event scrubs the events after it', async ({
+    page,
+    request,
+  }) => {
+    const project = await createProject(request);
+    const seen = await sendError(request, project.dsn, {
+      type: 'OrderError',
+      value: 'order ORD-4821 failed',
+    });
+
+    await page.goto(`/projects/${project.id}/settings/data`);
+    await page.getByRole('button', { name: 'Add rule' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add scrubbing rule' });
+    await dialog.getByRole('combobox', { name: 'Method' }).click();
+    await page.getByRole('option', { name: 'Replace' }).click();
+    await expect(page.getByRole('listbox')).toBeHidden();
+    await dialog.getByRole('textbox', { name: 'Placeholder' }).fill('[order]');
+    await dialog.getByRole('combobox', { name: 'Data type' }).click();
+    await page.getByRole('option', { name: 'Regex matches' }).click();
+    await expect(page.getByRole('listbox')).toBeHidden();
+    await dialog.getByRole('textbox', { name: 'Regex' }).fill('ORD-\\d+');
+
+    // The source is picked from what the event held, as Sentry offers it.
+    const eventId = dialog.getByRole('textbox', { name: 'Event ID' });
+    await eventId.fill(seen.eventId);
+    await eventId.press('Enter');
+    await expect(
+      dialog.getByLabel('Suggestions from this event'),
+    ).toBeVisible();
+    await dialog.getByRole('combobox', { name: 'Source' }).fill('$error.v');
+    await page.getByRole('option', { name: /\$error\.value/ }).click();
+    await expect(dialog.getByRole('combobox', { name: 'Source' })).toHaveValue(
+      '$error.value',
+    );
+    await dialog.getByRole('button', { name: 'Save rule' }).click();
+    await expect(dialog).toBeHidden();
+
+    await page.reload();
+    await expect(
+      page.getByText('[Replace] [ORD-\\d+] with [order]'),
+    ).toBeVisible();
+    await expect(page.getByText('from $error.value')).toBeVisible();
+
+    const next = await sendError(request, project.dsn, {
+      type: 'OrderError',
+      value: 'order ORD-77 failed',
+    });
+    const stored = await request.get(
+      `/api/projects/${project.id}/events/sentry/${next.eventId}`,
+    );
+    const body = JSON.stringify(await stored.json());
+    expect(body).toContain('order [order] failed');
+    expect(body).not.toContain('ORD-77');
+  });
+
+  test('what was scrubbed is marked on the event, with the rule that did it', async ({
+    page,
+    request,
+  }) => {
+    const project = await createProject(request);
+    const { issueId } = await sendError(request, project.dsn, {
+      type: 'LoginError',
+      value: 'login failed',
+      extra: {
+        password: 'hunter2',
+        a_password_number: 42,
+        plan: 'pro',
+        nested: { creds: { password: 'x' } },
+      },
+      // Headers as pairs, as Relay stores them.
+      request: {
+        method: 'GET',
+        url: 'https://api.example.com/',
+        headers: [['Authorization', 'Bearer abc']],
+      },
+    });
+
+    await page.goto(`/projects/${project.id}/issues/${issueId}`);
+    const details = page.locator('#details');
+    // The value, the header and the one nested in a tree, each marked.
+    const filtered = details.getByText('[Filtered]', { exact: true });
+    await expect(filtered).toHaveCount(3);
+    for (const each of await filtered.all()) {
+      await expect(each).toHaveClass(/bg-danger-surface/);
+    }
+    // A header row of its own, named by the header, not a tree of the pair.
+    await expect(
+      details.getByText('Authorization', { exact: true }),
+    ).toBeVisible();
+    await filtered.first().hover();
+    await expect(
+      page.getByText(
+        'Replaced by a data scrubbing rule in the project settings',
+      ),
+    ).toBeVisible();
+    // A value taken out reads as one, not as the `null` it became.
+    await expect(details.getByText('<redacted>')).toBeVisible();
+    await expect(details.getByText('pro', { exact: true })).not.toHaveClass(
+      /bg-danger-surface/,
+    );
+  });
+
+  test("a request's body and cookies are shown, with what was scrubbed in them marked", async ({
+    page,
+    request,
+  }) => {
+    const project = await createProject(request);
+    const { issueId } = await sendError(request, project.dsn, {
+      type: 'PaymentDeclined',
+      value: 'card declined',
+      request: {
+        method: 'POST',
+        url: 'https://api.example.com/payments',
+        data: { card_number: '4242 4242 4242 4242', plan: 'pro' },
+        cookies: { sessionid: 'abc123', theme: 'dark' },
+      },
+    });
+
+    await page.goto(`/projects/${project.id}/issues/${issueId}`);
+    const details = page.locator('#details');
+    await expect(details.getByText('Body', { exact: true })).toBeVisible();
+    await expect(details.getByText('Cookies', { exact: true })).toBeVisible();
+    const filtered = details.getByText('[Filtered]', { exact: true });
+    // The card in the body and the session cookie.
+    await expect(filtered).toHaveCount(2);
+    for (const each of await filtered.all()) {
+      await expect(each).toHaveClass(/bg-danger-surface/);
+    }
+    // A JSON body is a tree, as Sentry shows it; cookies are rows.
+    await expect(
+      details.getByText('card_number', { exact: true }),
+    ).toBeVisible();
+    await expect(details.getByText('"pro"', { exact: true })).toBeVisible();
+    await expect(details.getByText('dark', { exact: true })).toBeVisible();
+    await expect(details.getByText('dark', { exact: true })).not.toHaveClass(
+      /bg-danger-surface/,
+    );
+  });
+
+  test('a form body, the query string and the Cookie header are read into rows', async ({
+    page,
+    request,
+  }) => {
+    const project = await createProject(request);
+    const { issueId } = await sendError(request, project.dsn, {
+      type: 'PaymentDeclined',
+      value: 'card declined',
+      request: {
+        method: 'post',
+        url: 'https://api.example.com/payments?token=abc&step=review',
+        data: 'card_number=4242+4242+4242+4242&plan=pro',
+        headers: [['Cookie', 'sessionid=abc123; theme=dark']],
+      },
+    });
+
+    await page.goto(`/projects/${project.id}/issues/${issueId}`);
+    const details = page.locator('#details');
+    // The token, the card and the session cookie, each in a row of its own.
+    const filtered = details.getByText('[Filtered]', { exact: true });
+    await expect(filtered).toHaveCount(3);
+    for (const name of ['token', 'card_number', 'sessionid', 'step']) {
+      await expect(details.getByText(name, { exact: true })).toBeVisible();
+    }
+    await expect(details.getByText('review', { exact: true })).toBeVisible();
+    await expect(details.getByText('pro', { exact: true })).toBeVisible();
+    await expect(
+      details.getByText('https://api.example.com/payments', { exact: true }),
+    ).toBeVisible();
+    await expect(details.getByText('Cookie', { exact: true })).toHaveCount(0);
+  });
+
+  test('a request the rows cannot hold is still shown', async ({
+    page,
+    request,
+  }) => {
+    const project = await createProject(request);
+    const set = await request.patch(`/api/projects/${project.id}`, {
+      data: {
+        relay_pii_config: JSON.stringify({
+          rules: {},
+          applications: { 'request.cookies': ['@anything:remove'] },
+        }),
+      },
+    });
+    expect(set.ok()).toBe(true);
+    const { issueId } = await sendError(request, project.dsn, {
+      type: 'FormError',
+      value: 'bad form',
+      request: {
+        // Only a query string and a fragment once the URL is read.
+        url: '?step=2#pay',
+        // Not a form once parsed, whatever its header says.
+        data: 'flag=',
+        headers: [['Content-Type', 'application/x-www-form-urlencoded']],
+        cookies: { sessionid: 'abc123' },
+      },
+    });
+
+    await page.goto(`/projects/${project.id}/issues/${issueId}`);
+    const details = page.locator('#details');
+    await expect(details.getByText('Request', { exact: true })).toBeVisible();
+    await expect(details.getByText('step', { exact: true })).toBeVisible();
+    await expect(details.getByText('pay', { exact: true })).toBeVisible();
+    await expect(details.getByText('flag=', { exact: true })).toBeVisible();
+    // Cookies taken out whole read as taken out, not as nothing.
+    await expect(details.getByText('Cookies', { exact: true })).toBeVisible();
+    await expect(details.getByText('<redacted>')).toBeVisible();
+
+    // A request with nothing else is still a Request section.
+    const only = await sendError(request, project.dsn, {
+      type: 'QueryError',
+      value: 'bad query',
+      request: { url: '?page=3&draft=' },
+    });
+    await page.goto(`/projects/${project.id}/issues/${only.issueId}`);
+    await expect(
+      page.locator('#details').getByText('page', { exact: true }),
+    ).toBeVisible();
+    // A parameter sent empty is still one.
+    await expect(
+      page.locator('#details').getByText('draft', { exact: true }),
+    ).toBeVisible();
+  });
+
+  test('what was scrubbed in the trace, the trail, the tags and the user is marked too', async ({
+    page,
+    request,
+  }) => {
+    const project = await createProject(request);
+    const set = await request.patch(`/api/projects/${project.id}`, {
+      data: {
+        scrub_ip_addresses: true,
+        relay_pii_config: JSON.stringify({
+          rules: {},
+          applications: {
+            'tags.secret': ['@anything:remove'],
+            // The defaults leave an exception's message alone, as Relay's do.
+            '$error.value': ['@creditcard:filter'],
+            // A URL is only scrubbed when a selector names it, as in Relay.
+            'request.url': ['@urlauth:legacy'],
+          },
+        }),
+      },
+    });
+    expect(set.ok()).toBe(true);
+    const { issueId } = await sendError(request, project.dsn, {
+      type: 'LoginError',
+      value: 'declined card 4242424242424242',
+      vars: { password: 'pw', attempts: 3 },
+      request: { url: 'https://jane:hunter2@api.example.com/login' },
+      more: {
+        logentry: { formatted: 'charged 4242424242424242' },
+        breadcrumbs: {
+          values: [{ category: 'auth', message: 'paid with 4242424242424242' }],
+        },
+        tags: { secret: 'shh', team: 'core' },
+        user: { id: '42', ip_address: '198.51.100.1' },
+      },
+    });
+
+    await page.goto(`/projects/${project.id}/issues/${issueId}`);
+    const marked = async (section: string, text: string) => {
+      const found = page
+        .locator(`#${section}`)
+        .getByText(text, { exact: true });
+      await expect(found.first()).toBeVisible();
+      // The tint is on the span around the text (`<redacted>` is in an `<i>`).
+      for (const each of await found.all()) {
+        await expect(
+          each.locator('xpath=ancestor-or-self::span[1]'),
+        ).toHaveClass(/bg-danger-surface/);
+      }
+    };
+    // The exception's value and a variable of the frame.
+    await expect(
+      page.locator('#stacktrace').getByText('[Filtered]', { exact: true }),
+    ).toHaveCount(2);
+    await marked('stacktrace', '[Filtered]');
+    await marked('breadcrumbs', '[Filtered]');
+    await marked('details', '[creditcard]'); // the log entry
+    await marked('tags', '<redacted>');
+    await marked('highlights', '[Filtered]'); // the password in the URL
+    await marked('context', '<redacted>'); // the user's address
+    await expect(
+      page.locator('#tags').getByText('core', { exact: true }),
+    ).not.toHaveClass(/bg-danger-surface/);
+  });
+
+  test('scrubbed values read right in colored text, taken out or kept as the SDK sent them', async ({
+    page,
+    request,
+  }) => {
+    const project = await createProject(request);
+    const set = await request.patch(`/api/projects/${project.id}`, {
+      data: {
+        relay_pii_config: JSON.stringify({
+          rules: {
+            gone: {
+              type: 'pattern',
+              pattern: '^gone$',
+              redaction: { method: 'remove' },
+            },
+          },
+          applications: {
+            '$error.value': ['@creditcard:filter'],
+            'request.url': ['@anything:remove'],
+            '$logentry.formatted': ['gone'],
+          },
+        }),
+      },
+    });
+    expect(set.ok()).toBe(true);
+    const tinted = (found: ReturnType<typeof page.getByText>) =>
+      expect(found.locator('xpath=ancestor-or-self::span[1]')).toHaveClass(
+        /bg-danger-surface/,
+      );
+
+    // Colored text, an address taken out, a null the SDK annotated itself.
+    const colored = await sendError(request, project.dsn, {
+      type: 'PayError',
+      value: '\u001b[31mdeclined 4242424242424242\u001b[0m',
+      request: { url: 'https://api.example.com/pay' },
+      more: {
+        logentry: { formatted: '\u001b[1mcharged 4242424242424242\u001b[0m' },
+        extra: { note: null },
+        _meta: { extra: { note: { '': { err: ['invalid_data'] } } } },
+      },
+    });
+    await page.goto(`/projects/${project.id}/issues/${colored.issueId}`);
+    const trace = page.locator('#stacktrace');
+    await tinted(trace.getByText('[Filtered]', { exact: true }));
+    await expect(trace.getByText('[31m')).toHaveCount(0);
+    const details = page.locator('#details');
+    await tinted(details.getByText('[creditcard]', { exact: true }));
+    await expect(details.getByText('[1m')).toHaveCount(0);
+    await tinted(page.locator('#highlights').getByText('<redacted>'));
+    await tinted(details.getByText('<redacted>')); // the request's URL
+    await expect(details.getByText('null', { exact: true })).toBeVisible();
+
+    // A URL taken out with a tag to fall back on; a message taken out whole.
+    const fallback = await sendError(request, project.dsn, {
+      type: 'TagError',
+      value: 'plain',
+      request: { url: 'https://api.example.com/pay' },
+      more: {
+        tags: { url: 'https://tag.example.com/' },
+        logentry: { formatted: 'gone' },
+      },
+    });
+    await page.goto(`/projects/${project.id}/issues/${fallback.issueId}`);
+    const url = page
+      .locator('#highlights')
+      .getByText('https://tag.example.com/', { exact: true });
+    await expect(url).toBeVisible();
+    await expect(
+      page
+        .locator('#highlights dd')
+        .filter({ hasText: 'https://tag.example.com/' })
+        .locator('.bg-danger-surface'),
+    ).toHaveCount(0);
+    const formatted = page
+      .locator('#details div')
+      .filter({ has: page.getByText('Formatted', { exact: true }) })
+      .last();
+    await tinted(formatted.getByText('<redacted>'));
+  });
+
   test('a member sees a project only once added to it', async ({
     page,
     browser,

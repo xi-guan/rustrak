@@ -1004,9 +1004,47 @@ impl ErrorProcessor {
         }
         drop_stale_breadcrumbs(&mut event_data);
         move_custom_user_keys_into_data(&mut event_data);
+        crate::services::request_normalization::normalize_request(&mut event_data);
+        crate::services::event_trim::cap_stack_frames(&mut event_data);
+        // Up to 0.40 a bare array was grouped by its frames as they came.
+        let bare_key =
+            wrap_bare_stack_traces(&mut event_data).then(|| calculate_grouping_key(&event_data));
+        // Rewrite stack frames using source maps (non-fatal)
+        let mut fields_before = crate::services::sourcemap::rewrite_frames(
+            self.sourcemap_provider.as_ref(),
+            project_id,
+            &mut event_data,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            log::warn!(
+                "source map rewriting failed for event {}: {:?}",
+                metadata.event_id,
+                e
+            );
+            Default::default()
+        });
+        // Deobfuscate JVM frames with ProGuard mappings and source
+        // bundles, before grouping as Sentry does (non-fatal).
+        crate::services::jvm::process_event(
+            self.sourcemap_provider.as_ref(),
+            project_id,
+            &mut event_data,
+        )
+        .await;
+        // Symbolicate native (Apple) frames with dSYMs, likewise.
+        crate::services::native::process_event(
+            self.sourcemap_provider.as_ref(),
+            project_id,
+            &mut event_data,
+        )
+        .await;
         // Scrubbed here, where the event is parsed anyway, rather than at
         // ingest: the spool holds it as sent until now, as Relay's buffer
-        // holds an envelope until it is processed. Not an issue the server
+        // holds an envelope until it is processed. After symbolication, so
+        // what it brings in (a path in its author's home) is scrubbed too:
+        // Sentry scrubs again after it, which one pass here does without
+        // hashing or masking anything twice. Not an issue the server
         // raised itself (`occurrence`, which ingest takes out of an SDK's
         // event, so one that is not a valid issue of ours is an SDK's): it
         // is made of a transaction or replay already scrubbed, and Sentry's
@@ -1042,36 +1080,6 @@ impl ErrorProcessor {
         if feedback.is_some() && event_data.get("level").and_then(relay_level).is_none() {
             event_data["level"] = serde_json::json!("info");
         }
-        crate::services::event_trim::cap_stack_frames(&mut event_data);
-        // Rewrite stack frames using source maps (non-fatal)
-        if let Err(e) = crate::services::sourcemap::rewrite_frames(
-            self.sourcemap_provider.as_ref(),
-            project_id,
-            &mut event_data,
-        )
-        .await
-        {
-            log::warn!(
-                "source map rewriting failed for event {}: {:?}",
-                metadata.event_id,
-                e
-            );
-        }
-        // Deobfuscate JVM frames with ProGuard mappings and source
-        // bundles, before grouping as Sentry does (non-fatal).
-        crate::services::jvm::process_event(
-            self.sourcemap_provider.as_ref(),
-            project_id,
-            &mut event_data,
-        )
-        .await;
-        // Symbolicate native (Apple) frames with dSYMs, likewise.
-        crate::services::native::process_event(
-            self.sourcemap_provider.as_ref(),
-            project_id,
-            &mut event_data,
-        )
-        .await;
 
         // Trim oversized fields (deep context windows, frame vars, huge
         // breadcrumb trails) for events whose raw payload came in above the
@@ -1126,10 +1134,13 @@ impl ErrorProcessor {
         let grouping_key_hash = hash_grouping_key(&grouping_key);
         let mut legacy_grouping_key_hashes = Vec::new();
         if feedback.is_none() && occurrence.is_none() {
-            for key in [
+            let key_v3 = (!fields_before.is_empty()).then(|| {
+                crate::services::calculate_grouping_key_v3(&mut event_data, &mut fields_before)
+            });
+            for key in key_v3.into_iter().chain(bare_key).chain([
                 crate::services::calculate_grouping_key_v2(&event_data),
                 crate::services::calculate_grouping_key_v1(&event_data),
-            ] {
+            ]) {
                 let hash = hash_grouping_key(&key);
                 if hash != grouping_key_hash && !legacy_grouping_key_hashes.contains(&hash) {
                     legacy_grouping_key_hashes.push(hash);
@@ -2375,6 +2386,19 @@ fn drop_stale_breadcrumbs(event_data: &mut serde_json::Value) {
     if let Some(crumbs) = crumbs.as_array_mut() {
         crumbs.retain(|crumb| !is_stale(crumb, "timestamp"));
     }
+}
+
+/// Relay's `Values<T>`: a bare array of exceptions or threads is read as
+/// `{ "values": [...] }`, the form symbolication walks. Whether any was one.
+fn wrap_bare_stack_traces(event_data: &mut serde_json::Value) -> bool {
+    let mut wrapped = false;
+    for key in ["exception", "threads"] {
+        if let Some(root) = event_data.get_mut(key).filter(|root| root.is_array()) {
+            *root = serde_json::json!({ "values": root.take() });
+            wrapped = true;
+        }
+    }
+    wrapped
 }
 
 /// Relay's `normalize_user`: a key `user` does not define moves into

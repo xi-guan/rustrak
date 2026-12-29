@@ -2808,6 +2808,11 @@ export type ProjectResponse = {
      */
     rate_limited_event_count: number;
     /**
+     * Advanced Data Scrubbing's rules, as a JSON string; `null` when there
+     * are none.
+     */
+    relay_pii_config: string | null;
+    /**
      * Whether a React hydration error in a replay does (Sentry's
      * `sentry:replay_hydration_error_issues`).
      */
@@ -3528,6 +3533,33 @@ export type Scope = 'instance' | 'project';
 
 export type SeenResponse = {
     has_seen: boolean;
+};
+
+/**
+ * A selector for a data scrubbing rule, with the values it named.
+ */
+export type SelectorSuggestion = {
+    /**
+     * What it named in the event, when that was a string.
+     */
+    examples: Array<string>;
+    /**
+     * Always `value`: a selector, not an operator.
+     */
+    type: SelectorSuggestionType;
+    /**
+     * The selector, such as `extra.order` or `$frame.vars.foo`.
+     */
+    value: string;
+};
+
+export type SelectorSuggestionType = 'value';
+
+/**
+ * The selectors of an event's fields.
+ */
+export type SelectorSuggestionsResponse = {
+    suggestions: Array<SelectorSuggestion>;
 };
 
 /**
@@ -4577,6 +4609,12 @@ export type UpdateProject = {
      * Absent leaves it as it is; `null` removes it.
      */
     rate_limit_per_minute?: number | null;
+    /**
+     * Advanced Data Scrubbing (Sentry's `relayPiiConfig`): rules, and the
+     * selectors each applies to, as a JSON string in Relay's format. They
+     * run before the data scrubber's. An empty string removes them.
+     */
+    relay_pii_config?: string | null;
     /**
      * Whether a React hydration error in a replay does (Sentry's
      * `sentry:replay_hydration_error_issues`).
@@ -7432,6 +7470,11 @@ export type ProjectsListResponses = {
              */
             rate_limited_event_count: number;
             /**
+             * Advanced Data Scrubbing's rules, as a JSON string; `null` when there
+             * are none.
+             */
+            relay_pii_config: string | null;
+            /**
              * Whether a React hydration error in a replay does (Sentry's
              * `sentry:replay_hydration_error_issues`).
              */
@@ -7635,6 +7678,49 @@ export type ProjectsUpdateResponses = {
 };
 
 export type ProjectsUpdateResponse = ProjectsUpdateResponses[keyof ProjectsUpdateResponses];
+
+export type ProjectsListSelectorSuggestionsData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        id: number;
+    };
+    query?: {
+        /**
+         * The Sentry ID of one of the project's events, 32 hex digits.
+         */
+        event_id?: string | null;
+    };
+    url: '/api/projects/{id}/data-scrubbing-selector-suggestions';
+};
+
+export type ProjectsListSelectorSuggestionsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ErrorResponse;
+    /**
+     * Forbidden
+     */
+    403: ErrorResponse;
+    /**
+     * Not found
+     */
+    404: ErrorResponse;
+};
+
+export type ProjectsListSelectorSuggestionsError = ProjectsListSelectorSuggestionsErrors[keyof ProjectsListSelectorSuggestionsErrors];
+
+export type ProjectsListSelectorSuggestionsResponses = {
+    /**
+     * Selectors, none without an event that is found
+     */
+    200: SelectorSuggestionsResponse;
+};
+
+export type ProjectsListSelectorSuggestionsResponse = ProjectsListSelectorSuggestionsResponses[keyof ProjectsListSelectorSuggestionsResponses];
 
 export type AgentsConversationsData = {
     body?: never;

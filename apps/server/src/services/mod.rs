@@ -34,6 +34,7 @@ pub mod query_shape;
 pub mod rate_limit;
 pub mod release;
 pub mod replay;
+pub mod request_normalization;
 pub mod resolution;
 pub mod role;
 pub mod saved_view;
@@ -68,8 +69,8 @@ pub use gen_ai::{
     normalize_gen_ai_attributes,
 };
 pub use grouping::{
-    DenormalizedFields, calculate_grouping_key, calculate_grouping_key_v2, get_denormalized_fields,
-    hash_grouping_key,
+    DenormalizedFields, calculate_grouping_key, calculate_grouping_key_v2,
+    calculate_grouping_key_v3, get_denormalized_fields, hash_grouping_key,
 };
 pub use invitation::InvitationService;
 pub use issue::IssueService;

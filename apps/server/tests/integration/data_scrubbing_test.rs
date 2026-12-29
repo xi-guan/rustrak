@@ -104,6 +104,11 @@ async fn a_new_project_scrubs_with_the_defaults() {
         event["extra"],
         json!({ "password": "[Filtered]", "plan": "pro" })
     );
+    // What was filtered, kept with the event for the dashboard to show.
+    assert_eq!(
+        event["_meta"]["extra"]["password"][""]["rem"],
+        json!([["@password:filter", "s", 0, 10]])
+    );
     assert_eq!(
         event["exception"]["values"][0]["value"],
         "password hunter2 rejected"
@@ -168,17 +173,19 @@ async fn the_instance_s_settings_apply_to_every_project() {
         scrub_defaults: true,
         sensitive_fields: vec!["pin".into()],
         safe_fields: vec!["plan_password".into()],
+        pii_config: Some(json!({ "applications": { "extra.note": ["@ip"] } }).to_string()),
         ..crate::common::config()
     };
     let app = crate::common::app_with_config(&db.pool, config).await;
     let (status, body) = patch(&app, &project, json!({ "scrub_data": false })).await;
     assert_eq!(status, 200, "{body}");
 
-    let extra = json!({ "password": "x", "pin": "1234", "plan_password": "kept" });
+    let extra =
+        json!({ "password": "x", "pin": "1234", "plan_password": "kept", "note": "from 10.0.0.1" });
     send(&app, &project, "event", &error_event(extra)).await;
     assert_eq!(
         stored_event(&db, &project).await["extra"],
-        json!({ "password": "[Filtered]", "pin": "[Filtered]", "plan_password": "kept" })
+        json!({ "password": "[Filtered]", "pin": "[Filtered]", "plan_password": "kept", "note": "from [ip]" })
     );
 }
 
@@ -335,4 +342,353 @@ async fn an_event_naming_a_null_occurrence_is_scrubbed() {
 
     let stored = stored_event(&db, &project).await;
     assert_eq!(stored["extra"]["password"], "[Filtered]");
+}
+
+/// A project's `relay_pii_config` (Sentry's Advanced Data Scrubbing) runs
+/// on what arrives, before the data scrubber, and an empty one clears it.
+#[actix_web::test]
+async fn a_project_s_advanced_rules_scrub_what_arrives() {
+    let db = TestDb::new().await;
+    let project = project(&db).await;
+    let app = crate::common::app(&db.pool).await;
+
+    let config = json!({
+        "rules": { "0": { "type": "pattern", "pattern": r"ord-\d+", "redaction": { "method": "replace", "text": "[order]" } } },
+        "applications": { "extra.note": ["0"] },
+    })
+    .to_string();
+    let (status, body) = patch(&app, &project, json!({ "relay_pii_config": config })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["relay_pii_config"], config);
+
+    send(
+        &app,
+        &project,
+        "event",
+        &error_event(json!({ "note": "paid ord-77", "password": "x" })),
+    )
+    .await;
+    let stored = stored_event(&db, &project).await;
+    assert_eq!(stored["extra"]["note"], "paid [order]");
+    assert_eq!(stored["extra"]["password"], "[Filtered]");
+
+    let (status, body) = patch(&app, &project, json!({ "relay_pii_config": "" })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["relay_pii_config"], Value::Null);
+}
+
+/// What Sentry refuses to save: advanced rules that Relay could not run,
+/// safe fields that are not selectors, too long a list of sensitive fields.
+#[actix_web::test]
+async fn invalid_scrubbing_settings_are_refused() {
+    let db = TestDb::new().await;
+    let project = project(&db).await;
+    let app = crate::common::app(&db.pool).await;
+
+    for (body, field) in [
+        (json!({ "relay_pii_config": "{" }), "relay_pii_config"),
+        (
+            json!({ "relay_pii_config": json!({ "rules": { "0": { "type": "pattern", "pattern": "(" } }, "applications": { "$string": ["0"] } }).to_string() }),
+            "relay_pii_config",
+        ),
+        (json!({ "safe_fields": ["extra.ok", "*"] }), "safe_fields"),
+        (
+            json!({ "sensitive_fields": ["x".repeat(4001)] }),
+            "sensitive_fields",
+        ),
+    ] {
+        let (status, response) = patch(&app, &project, body.clone()).await;
+        assert_eq!(status, 400, "{body} -> {response}");
+        assert_eq!(response["error"]["fields"][0]["field"], field, "{response}");
+    }
+
+    // Characters, as Sentry counts them, not bytes.
+    let (status, body) = patch(
+        &app,
+        &project,
+        json!({ "sensitive_fields": ["密".repeat(1334)] }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+}
+
+/// A source map that maps every frame to a file in its author's home.
+struct HomeSourceMap;
+
+#[async_trait::async_trait]
+impl rustrak::services::sourcemap::SourceMapProvider for HomeSourceMap {
+    async fn fetch_sourcemap(
+        &self,
+        _project_id: i32,
+        _debug_id: &str,
+        _file_type: &str,
+    ) -> rustrak::error::AppResult<Option<rustrak::services::sourcemap::SourceMapEntry>> {
+        let map = json!({
+            "version": 3,
+            "sources": ["/Users/jane/shop/src/page.tsx"],
+            "sourcesContent": ["line 1"],
+            "mappings": "AAAA",
+        });
+        Ok(Some(rustrak::services::sourcemap::SourceMapEntry {
+            data: map.to_string().into(),
+        }))
+    }
+}
+
+/// Scrubbed again once source maps have rewritten its frames, as Sentry
+/// scrubs again after symbolication: what they bring in is scrubbed too.
+#[actix_web::test]
+async fn what_symbolication_brings_in_is_scrubbed() {
+    let db = TestDb::new().await;
+    let project = project(&db).await;
+    let config = json!({ "applications": { "$frame.filename": ["@userpath"] } }).to_string();
+    sqlx::query("UPDATE projects SET relay_pii_config = $1 WHERE id = $2")
+        .bind(&config)
+        .bind(project.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let event_id = uuid::Uuid::new_v4().simple().to_string();
+    let event = json!({
+        "event_id": event_id,
+        "platform": "javascript",
+        "debug_meta": { "images": [{ "type": "sourcemap", "code_file": "app.min.js",
+            "debug_id": "c941d872-af1f-4f0c-a7ff-ad3d295fe153" }] },
+        "exception": { "values": [{ "type": "TypeError", "value": "x",
+            "stacktrace": { "frames": [{ "filename": "app.min.js", "lineno": 1, "colno": 0 }] } }] },
+    });
+    crate::common::store_event(
+        dir.path(),
+        project.id,
+        &event_id,
+        event.to_string().as_bytes(),
+    )
+    .await
+    .unwrap();
+    let metadata = rustrak::ingest::EventMetadata {
+        event_id: event_id.clone(),
+        project_id: project.id,
+        ingested_at: chrono::Utc::now(),
+        remote_addr: None,
+        sent_at: None,
+    };
+    crate::common::process_error_event(
+        &db.pool,
+        &metadata,
+        dir.path(),
+        &Default::default(),
+        std::sync::Arc::new(HomeSourceMap),
+    )
+    .await
+    .unwrap();
+
+    let stored = stored_event(&db, &project).await;
+    let frame = &stored["exception"]["values"][0]["stacktrace"]["frames"][0];
+    assert_eq!(
+        frame["filename"], "/Users/[user]/shop/src/page.tsx",
+        "{frame}"
+    );
+}
+
+async fn suggestions<S>(app: &S, project: &Project, query: &str) -> (StatusCode, Value)
+where
+    S: Service<actix_http::Request, Response = ServiceResponse, Error = actix_web::Error>,
+{
+    let req = test::TestRequest::get()
+        .uri(&format!(
+            "/api/projects/{}/data-scrubbing-selector-suggestions{query}",
+            project.id
+        ))
+        .insert_header(("Authorization", format!("Bearer {}", project.token)))
+        .to_request();
+    let resp = test::call_service(app, req).await;
+    (resp.status(), test::read_body_json(resp).await)
+}
+
+/// An event's fields, as selectors with what they held, to complete a rule's
+/// selector, as Sentry's `data-scrubbing-selector-suggestions` does: by the
+/// event's id, from what was stored.
+#[actix_web::test]
+async fn an_event_suggests_selectors_for_rules() {
+    let db = TestDb::new().await;
+    let project = project(&db).await;
+    let app = crate::common::app(&db.pool).await;
+    send(
+        &app,
+        &project,
+        "event",
+        &error_event(json!({ "order": "ORD-1" })),
+    )
+    .await;
+    stored_event(&db, &project).await;
+    let event_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT event_id FROM events WHERE project_id = $1")
+            .bind(project.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+
+    let (status, body) =
+        suggestions(&app, &project, &format!("?event_id={}", event_id.simple())).await;
+    assert_eq!(status, 200, "{body}");
+    let found = body["suggestions"].as_array().unwrap();
+    assert!(
+        found.contains(&json!({ "type": "value", "value": "extra.order", "examples": ["ORD-1"] })),
+        "{body}"
+    );
+    // One entry per selector, every example under it.
+    let mut values: Vec<_> = found.iter().map(|s| s["value"].as_str().unwrap()).collect();
+    let all = values.len();
+    values.sort_unstable();
+    values.dedup();
+    assert_eq!(values.len(), all, "{found:?}");
+    let string = found.iter().find(|s| s["value"] == "$string").unwrap();
+    assert!(
+        string["examples"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("ORD-1")),
+        "{body}"
+    );
+
+    for query in [
+        "",
+        "?event_id=",
+        "?event_id=not-an-id",
+        &format!("?event_id={}", uuid::Uuid::new_v4().simple()),
+    ] {
+        let (status, body) = suggestions(&app, &project, query).await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::OK, json!({ "suggestions": [] })),
+            "{query}"
+        );
+    }
+}
+
+/// An error event with two attachments, `notes.txt` and `other.txt`, each
+/// holding `text`.
+async fn send_with_attachments<S>(app: &S, project: &Project, text: &[u8])
+where
+    S: Service<actix_http::Request, Response = ServiceResponse, Error = actix_web::Error>,
+{
+    let event = error_event(json!({})).to_string();
+    let event_id = uuid::Uuid::new_v4().simple().to_string();
+    let mut envelope = format!(
+        "{}\n{}\n{event}\n",
+        json!({ "event_id": event_id }),
+        json!({ "type": "event", "length": event.len() })
+    )
+    .into_bytes();
+    for name in ["notes.txt", "other.txt"] {
+        let header = json!({ "type": "attachment", "length": text.len(), "filename": name });
+        envelope.extend(format!("{header}\n").into_bytes());
+        envelope.extend(text);
+        envelope.push(b'\n');
+    }
+    let req = test::TestRequest::post()
+        .uri(&format!(
+            "/api/{}/envelope/?sentry_key={}&sentry_version=7",
+            project.id, project.key
+        ))
+        .set_payload(envelope)
+        .to_request();
+    let resp = test::call_service(app, req).await;
+    assert_eq!(resp.status(), 200);
+}
+
+async fn stored_attachments(db: &TestDb, project: &Project) -> Vec<(String, Vec<u8>)> {
+    crate::common::eventually(|| async {
+        let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
+            "SELECT filename, data FROM event_attachments WHERE project_id = $1 ORDER BY filename",
+        )
+        .bind(project.id)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        (!rows.is_empty()).then_some(rows)
+    })
+    .await
+}
+
+#[actix_web::test]
+async fn an_attachment_a_rule_names_is_scrubbed_before_it_is_stored() {
+    let db = TestDb::new().await;
+    let project = project(&db).await;
+    let app = crate::common::app(&db.pool).await;
+    let config = json!({ "applications": { "$attachments.'notes.txt'": ["@ip:mask"] } });
+    let (status, body) = patch(
+        &app,
+        &project,
+        json!({ "relay_pii_config": config.to_string() }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    send_with_attachments(&app, &project, b"from 127.0.0.1 today").await;
+    assert_eq!(
+        stored_attachments(&db, &project).await,
+        vec![
+            ("notes.txt".to_string(), b"from ********* today".to_vec()),
+            ("other.txt".to_string(), b"from 127.0.0.1 today".to_vec()),
+        ]
+    );
+}
+
+#[actix_web::test]
+async fn the_defaults_store_attachments_as_sent() {
+    let db = TestDb::new().await;
+    let project = project(&db).await;
+    let app = crate::common::app(&db.pool).await;
+
+    send_with_attachments(&app, &project, b"password=hunter2 127.0.0.1").await;
+    let sent = b"password=hunter2 127.0.0.1".to_vec();
+    assert_eq!(
+        stored_attachments(&db, &project).await,
+        vec![
+            ("notes.txt".to_string(), sent.clone()),
+            ("other.txt".to_string(), sent),
+        ]
+    );
+}
+
+#[actix_web::test]
+async fn a_request_is_normalized_as_relay_does_before_it_is_scrubbed() {
+    let db = TestDb::new().await;
+    let project = project(&db).await;
+    let app = crate::common::app(&db.pool).await;
+    let mut event = error_event(json!({}));
+    event["request"] = json!({
+        "method": "post",
+        "url": "https://api.example.com/pay?token=abc&page=2#step2",
+        "data": "{\"card_number\":\"4242 4242 4242 4242\",\"plan\":\"pro\"}",
+        "headers": [["Cookie", "sessionid=abc; theme=dark"], ["Accept", "*/*"]],
+    });
+
+    send(&app, &project, "event", &event).await;
+
+    let request = &stored_event(&db, &project).await["request"];
+    assert_eq!(request["method"], "POST", "{request}");
+    assert_eq!(request["url"], "https://api.example.com/pay", "{request}");
+    assert_eq!(request["fragment"], "step2", "{request}");
+    // Parsed first, so each part is scrubbed by its name.
+    assert_eq!(
+        request["query_string"],
+        json!([["token", "[Filtered]"], ["page", "2"]]),
+        "{request}"
+    );
+    assert_eq!(
+        request["data"],
+        json!({ "card_number": "[Filtered]", "plan": "pro" }),
+        "{request}"
+    );
+    assert_eq!(request["inferred_content_type"], "application/json");
+    assert_eq!(
+        request["cookies"],
+        json!([["sessionid", "[Filtered]"], ["theme", "dark"]]),
+        "{request}"
+    );
+    assert_eq!(request["headers"], json!([["Accept", "*/*"]]), "{request}");
 }

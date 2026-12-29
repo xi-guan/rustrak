@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use crate::protocol::clamp;
 use crate::services::normalize_message_for_grouping;
+use crate::services::sourcemap::FieldsBefore;
 use crate::services::stacktrace_grouping::{Variant, stacktrace_values};
 use std::collections::{HashMap, HashSet};
 
@@ -26,6 +27,25 @@ pub fn calculate_grouping_key(event_data: &Value) -> String {
         event_data,
         grouping_components(event_data).join(GROUPING_SEPARATOR),
     )
+}
+
+/// The key as Rustrak computed it up to 0.40, when source maps resolved frames
+/// differently and the `in_app` of JavaScript frames stayed as sent: with what
+/// `rewrite_frames` returned put back.
+pub fn calculate_grouping_key_v3(event_data: &mut Value, before: &mut FieldsBefore) -> String {
+    let swap = |event_data: &mut Value, (pointer, value): &mut (String, Value)| {
+        if let Some(field) = event_data.pointer_mut(pointer) {
+            std::mem::swap(field, value);
+        }
+    };
+    before.iter_mut().for_each(|field| swap(event_data, field));
+    let key = calculate_grouping_key(event_data);
+    // In reverse, since a field can be inside a frame that was swapped first.
+    before
+        .iter_mut()
+        .rev()
+        .for_each(|field| swap(event_data, field));
+    key
 }
 
 /// The key as Rustrak computed it before stack traces counted (GH #740):
