@@ -40,7 +40,12 @@ PUBLIC_URL=https://rustrak.example.com
 
 # Self-hosted with custom port
 PUBLIC_URL=http://192.168.1.10:9090
+
+# On a path of a shared host
+PUBLIC_URL=https://example.com/rustrak
 ```
+
+With a path, the dashboard and the API are served under it: see [Under a sub-path](/configuration/production#under-a-sub-path).
 
 **Why this matters:** `HOST=0.0.0.0` is the TCP *bind* address. It means "listen on all interfaces" and is not a routable address. Without `PUBLIC_URL`, the DSN shown in the dashboard contains `http://0.0.0.0:8080/...`, which your SDK cannot reach. Set it even locally, e.g. `PUBLIC_URL=http://localhost:8080`.
 
@@ -363,7 +368,7 @@ REPLAY_STORAGE_PATH=/var/lib/rustrak/replays
 
 ### SOURCEMAP_CACHE_MB
 
-Once a source map has been read and parsed for one event, Rustrak keeps the parsed form in memory so the next event that hits the same file skips both steps. This budget caps that memory, measured as the size of the source map files it holds, and the least recently used map is dropped first. A map larger than the whole budget is never kept.
+Once a source map has been read and parsed for one event, Rustrak keeps the parsed form in memory so the next event that hits the same file skips both steps. This budget caps that memory, measured as the size of the source map files it holds and of the function names read from their minified files, and the least recently used map is dropped first. A map larger than the whole budget is never kept.
 
 ```bash
 SOURCEMAP_CACHE_MB=64
@@ -460,6 +465,14 @@ RUSTRAK_ALERTS_ALLOW_PRIVATE_NETWORKS=on
 ```
 
 Link-local and cloud metadata addresses stay refused either way.
+
+## GitLab
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RUSTRAK_GITLAB_PRIVATE_URL` | *(none)* | HTTPS address of your own GitLab when it is on a private network |
+
+Rustrak refuses to connect to a GitLab on a private address unless it is this exact one. See [GitLab repositories](/configuration/gitlab-repositories#gitlab-on-a-private-network).
 
 ## Uptime
 

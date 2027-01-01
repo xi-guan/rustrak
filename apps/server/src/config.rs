@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
+use crate::middleware::base_path::{base_path, conflict};
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub host: String,
@@ -107,6 +109,8 @@ pub struct Config {
     pub config_file: Option<std::path::PathBuf>,
     /// GitHub's REST API, or a GitHub Enterprise Server's.
     pub github_api_url: String,
+    /// Exact self-managed HTTPS base URL allowed to resolve to private addresses.
+    pub gitlab_private_url: Option<String>,
 }
 
 /// The anonymous telemetry switches. Whether anything is actually sent is
@@ -428,6 +432,7 @@ impl Default for Config {
             auth_trusted_networks: Vec::new(),
             create_superuser: None,
             config_file: None,
+            gitlab_private_url: None,
             github_api_url: "https://api.github.com".to_string(),
         }
     }
@@ -436,7 +441,7 @@ impl Default for Config {
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
         let defaults = Self::default();
-        Ok(Self {
+        let config = Self {
             host: env::var("HOST").unwrap_or(defaults.host),
             port: match non_empty("PORT") {
                 Some(port) => port.trim().parse().map_err(|_| ConfigError::InvalidPort)?,
@@ -537,8 +542,17 @@ impl Config {
                 .collect::<Result<_, _>>()?,
             create_superuser: env::var("CREATE_SUPERUSER").ok().map(Secret),
             config_file: non_empty("RUSTRAK_CONFIG").map(std::path::PathBuf::from),
+            gitlab_private_url: non_empty("RUSTRAK_GITLAB_PRIVATE_URL"),
             github_api_url: non_empty("GITHUB_API_URL").unwrap_or(defaults.github_api_url),
-        })
+        };
+        let public = config.public_url.as_deref().and_then(base_path);
+        let dashboard = config.dashboard.url.as_deref().and_then(base_path);
+        if let (Some(public), Some(dashboard)) = (public, dashboard)
+            && conflict(&public, &dashboard)
+        {
+            return Err(ConfigError::ConflictingBasePaths { public, dashboard });
+        }
+        Ok(config)
     }
 
     /// The address this server is reached at: `PUBLIC_URL`, else the bind
@@ -830,6 +844,7 @@ pub enum ConfigError {
     InvalidGroupRole(String),
     InvalidTrustedNetwork(String),
     InvalidPiiConfig(String),
+    ConflictingBasePaths { public: String, dashboard: String },
 }
 
 impl std::fmt::Display for ConfigError {
@@ -877,6 +892,12 @@ impl std::fmt::Display for ConfigError {
                 f,
                 "OIDC_DISABLE_PASSWORD_LOGIN is on, but SSO is not configured (OIDC_ISSUER_URL is unset). \
                  That would leave no way to sign in"
+            ),
+            ConfigError::ConflictingBasePaths { public, dashboard } => write!(
+                f,
+                "PUBLIC_URL is under {public} and DASHBOARD_URL under {dashboard}: one is the other \
+                 plus a path Rustrak uses itself. Leave that path out of both, since SDKs and the \
+                 dashboard add it themselves"
             ),
         }
     }

@@ -144,6 +144,44 @@ test.describe('issues', () => {
     ).toContainText(second.name);
   });
 
+  test('the all-projects list also shows the resolved issues of every project', async ({
+    page,
+    request,
+  }) => {
+    const marker = unique('done');
+    const projects = [
+      await createProject(request),
+      await createProject(request),
+    ];
+    for (const { id, dsn } of projects) {
+      const { issueId } = await sendError(request, dsn, {
+        type: 'ResolvedError',
+        value: marker,
+      });
+      const resolved = await request.patch(
+        `/api/projects/${id}/issues/${issueId}`,
+        { data: { status: 'resolved' } },
+      );
+      expect(resolved.ok()).toBe(true);
+    }
+
+    await page.goto(`/issues?q=${marker}`);
+    const rows = page
+      .getByRole('row')
+      .filter({ hasText: `ResolvedError: ${marker}` });
+    await expect(page.getByText('No issues found')).toBeVisible();
+    await expect(rows).toHaveCount(0);
+
+    await page.getByRole('radio', { name: 'Resolved' }).click();
+    await expect(rows).toHaveCount(projects.length);
+    // The search stays: only the state changes. Read from the address, since
+    // the rows would be there without it too.
+    await expect(page).toHaveURL((url) => url.searchParams.get('q') === marker);
+    for (const { name } of projects) {
+      await expect(rows.filter({ hasText: name })).toHaveCount(1);
+    }
+  });
+
   test('resolving the selected issues leaves the rest open', async ({
     page,
     request,
@@ -242,6 +280,64 @@ test.describe('issues', () => {
     await expect(
       row.getByRole('cell', { name: 'Me', exact: true }),
     ).toBeVisible();
+  });
+
+  test('an issue only offers to connect a repository while the project has none', async ({
+    page,
+    request,
+  }) => {
+    const project = await createProject(request);
+    const { issueId } = await sendError(request, project.dsn, {
+      type: 'KeyError',
+      value: "'user_id'",
+    });
+    const offer = (name: string) =>
+      page.getByRole('link', { name: `Connect this project to ${name}` });
+
+    await page.goto(`/projects/${project.id}/issues/${issueId}`);
+    await expect(offer('GitHub')).toBeVisible();
+    await expect(offer('GitLab')).toBeVisible();
+
+    // Both reads answered and drawn: until then no offer shows either way.
+    const github = `**/api/projects/${project.id}/github`;
+    const gitlab = `**/api/projects/${project.id}/gitlab`;
+    const reloadAndSettle = async () => {
+      const reads = [github, gitlab].map((url) => page.waitForResponse(url));
+      await page.reload();
+      for (const read of await Promise.all(reads)) await read.finished();
+      await expect(page.getByText('Activity', { exact: true })).toBeVisible();
+      await page.waitForLoadState('networkidle');
+    };
+
+    // A read that fails does not say the project has no repository.
+    await page.route(gitlab, (route) =>
+      route.fulfill({ status: 403, json: { error: 'Forbidden' } }),
+    );
+    await reloadAndSettle();
+    await expect(offer('GitHub')).toBeHidden();
+    await expect(offer('GitLab')).toBeHidden();
+    await page.unroute(gitlab);
+
+    await page.route(github, (route) =>
+      route.fulfill({
+        json: {
+          project_id: project.id,
+          installation_id: 1,
+          repo_full_name: 'acme/web',
+          html_url: 'https://github.com/acme/web',
+          default_branch: 'main',
+          code_mappings: [],
+          auto_create_issues: false,
+          auto_create_conditions: {},
+          issue_template: { labels: [], title_prefix: '', body_footer: '' },
+          codeowners_synced_at: null,
+          codeowners_rules: null,
+        },
+      }),
+    );
+    await reloadAndSettle();
+    await expect(offer('GitHub')).toBeHidden();
+    await expect(offer('GitLab')).toBeHidden();
   });
 
   test('a comment is kept in the issue activity', async ({ page, request }) => {

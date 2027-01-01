@@ -1134,10 +1134,12 @@ impl ErrorProcessor {
         let grouping_key_hash = hash_grouping_key(&grouping_key);
         let mut legacy_grouping_key_hashes = Vec::new();
         if feedback.is_none() && occurrence.is_none() {
-            let key_v3 = (!fields_before.is_empty()).then(|| {
-                crate::services::calculate_grouping_key_v3(&mut event_data, &mut fields_before)
-            });
-            for key in key_v3.into_iter().chain(bare_key).chain([
+            let keys_v3: Vec<String> = [&mut fields_before.in_0_41, &mut fields_before.in_0_40]
+                .into_iter()
+                .filter(|before| !before.is_empty())
+                .map(|before| crate::services::calculate_grouping_key_v3(&mut event_data, before))
+                .collect();
+            for key in keys_v3.into_iter().chain(bare_key).chain([
                 crate::services::calculate_grouping_key_v2(&event_data),
                 crate::services::calculate_grouping_key_v1(&event_data),
             ]) {
@@ -1713,11 +1715,11 @@ impl ErrorProcessor {
         if types.contains(&AlertType::NewIssue) {
             self.spawn_auto_create(pool, &e.project, &issue, facts);
         }
-        // A regression or an escalation reopens the linked GitHub issues too.
+        // A regression or an escalation reopens the linked repository issues too.
         if regressed || lifecycle == Some(AlertType::Escalating) {
-            crate::services::github::sync::spawn(
+            crate::services::repository::spawn(
                 "status sync",
-                crate::services::github::sync::mirror_status(pool.clone(), issue.id),
+                crate::services::repository::mirror_status(pool.clone(), issue.id),
             );
         }
         log::debug!(
@@ -1841,9 +1843,9 @@ impl ErrorProcessor {
             alert_type,
             Some(AlertType::Regression | AlertType::Escalating)
         ) {
-            crate::services::github::sync::spawn(
+            crate::services::repository::spawn(
                 "status sync",
-                crate::services::github::sync::mirror_status(pool.clone(), issue.id),
+                crate::services::repository::mirror_status(pool.clone(), issue.id),
             );
         }
         Ok(())
@@ -1882,7 +1884,7 @@ impl ErrorProcessor {
         }
     }
 
-    /// Opens the GitHub issue for a new-issue event, when the project's
+    /// Opens the repository issue for a new-issue event, when the project's
     /// filters let it.
     fn spawn_auto_create(
         &self,
@@ -1891,9 +1893,9 @@ impl ErrorProcessor {
         issue: &crate::models::Issue,
         facts: crate::services::alert::EventFacts<'_>,
     ) {
-        crate::services::github::sync::spawn(
+        crate::services::repository::spawn(
             "issue auto-create",
-            crate::services::github::sync::auto_create(
+            crate::services::repository::auto_create(
                 pool.clone(),
                 project.clone(),
                 issue.clone(),
